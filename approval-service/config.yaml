@@ -1,0 +1,40 @@
+# approval-service configuration
+# Secrets (SMTP password, Harness PAT, signing secret) are injected as
+# environment variables from HashiCorp Vault at runtime — not stored here.
+
+server:
+  port: 8080
+  # Base URL exposed to managers clicking links in the email.
+  # Must be reachable from the manager's email client (internal or external).
+  publicBaseUrl: "https://approval.internal.example.com"
+  apiKey: ""  # set via env: APPROVAL_SERVICE_API_KEY (Vault: secret/platform-engineering/approval-service/api_key)
+
+token:
+  # Token TTL in hours. normal = 48h, high urgency = 24h.
+  normalTTLHours: 48
+  highTTLHours: 24
+  # HMAC signing secret — set via env: TOKEN_SIGNING_SECRET
+  # Vault path: secret/data/platform-engineering/approval-service/signing_secret
+  signingSecret: ""
+
+store:
+  # SQLite database path inside the container. Use a mounted PVC for persistence.
+  sqlitePath: "/data/approval-service.db"
+
+smtp:
+  host: "smtp.example.com"
+  port: 587
+  user: "noreply-idp@example.com"
+  # Password — set via env: SMTP_PASSWORD
+  # Vault path: secret/data/platform-engineering/smtp/password
+  password: ""
+  from: "Platform Engineering <noreply-idp@example.com>"
+  fromName: "Platform Engineering"
+
+harness:
+  # Harness custom webhook URL for pipeline 2 (adgroup_add_execute).
+  # Get this from: Harness UI → Triggers → adgroup_execute_webhook_trigger → Copy Webhook URL
+  pipeline2WebhookUrl: "https://app.harness.io/gateway/pipeline/api/webhook/custom/<WEBHOOK_TOKEN>/v3?accountIdentifier=<ACCOUNT_ID>&orgIdentifier=cfg_sandbox_dev&projectIdentifier=cfgIDPproject&pipelineIdentifier=adgroup_add_execute&triggerIdentifier=adgroup_execute_webhook_trigger"
+  # PAT token — set via env: HARNESS_API_KEY
+  # Vault path: secret/data/platform-engineering/harness/api_key
+  apiKey: ""

@@ -1,0 +1,97 @@
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: adgroup-access-request
+  title: AD Group Access Request
+  description: >
+    Request access to an Active Directory group. Your manager will receive an
+    approval email with a one-click Approve / Reject link. No Harness login
+    required from the manager.
+  tags:
+    - access-management
+    - ad-group
+    - self-service
+spec:
+  owner: platform-engineering
+  type: access-request
+
+  parameters:
+    - title: Your Request
+      required:
+        - adGroupName
+        - businessJustification
+        - managerEmail
+      properties:
+        adGroupName:
+          title: AD Group Name
+          type: string
+          description: >
+            Full name of the Active Directory group you are requesting access to.
+            Example: dso-sysid-08284-developer
+          ui:autofocus: true
+
+        businessJustification:
+          title: Business Justification
+          type: string
+          description: >
+            Explain why you need access to this group and how it relates to your
+            current work or project.
+          ui:widget: textarea
+          ui:options:
+            rows: 4
+
+        managerEmail:
+          title: Your Manager Email
+          type: string
+          description: >
+            Your direct manager's email address. They will receive the approval
+            request email.
+          format: email
+
+        urgency:
+          title: Urgency
+          type: string
+          description: >
+            Select urgency level. High urgency will be highlighted in the
+            manager's email.
+          default: normal
+          enum:
+            - normal
+            - high
+          enumNames:
+            - Normal (48h approval window)
+            - High (24h approval window — manager alerted)
+
+  steps:
+    - id: trigger-adgroup-request-pipeline
+      name: Submit Access Request
+      action: trigger:harness-custom-pipeline
+      input:
+        url: "https://app.harness.io/ng/account/<ACCOUNT_ID>/org/cfg_sandbox_dev/projects/cfgIDPproject/pipelines/adgroup_request_send_email/pipeline-studio/"
+        inputset:
+          userName: ${{ user.entity.metadata.name }}
+          userEmail: ${{ user.entity.spec.profile.email }}
+          userDisplayName: ${{ user.entity.spec.profile.displayName }}
+          adGroupName: ${{ parameters.adGroupName }}
+          managerEmail: ${{ parameters.managerEmail }}
+          businessJustification: ${{ parameters.businessJustification }}
+          urgency: ${{ parameters.urgency }}
+        triggerIdentifier: adgroup_request_email_trigger
+
+  output:
+    links:
+      - title: View Pipeline Execution
+        url: ${{ steps['trigger-adgroup-request-pipeline'].output.executionUrl }}
+      - title: Check Request Status
+        url: ${{ steps['trigger-adgroup-request-pipeline'].output.executionUrl }}
+    text:
+      - title: What happens next?
+        content: |
+          Your request has been submitted. Here is what to expect:
+
+          1. **Manager notification** — ${{ parameters.managerEmail }} will receive an email within a few minutes with a one-click Approve or Reject link.
+          2. **Manager action** — Your manager clicks Approve or Reject directly in the email. No Harness login required.
+          3. **If approved** — A pipeline will automatically add you to **${{ parameters.adGroupName }}** and you will receive a confirmation email.
+          4. **If rejected** — You will receive an email with the reason. You may submit a new request with an updated justification.
+
+          **Approval window:** ${{ parameters.urgency == 'high' && '24 hours' || '48 hours' }}

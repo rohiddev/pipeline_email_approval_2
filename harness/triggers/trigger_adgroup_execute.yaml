@@ -1,0 +1,44 @@
+trigger:
+  name: adgroup execute webhook trigger
+  identifier: adgroup_execute_webhook_trigger
+  orgIdentifier: cfg_sandbox_dev
+  projectIdentifier: cfgIDPproject
+  target:
+    pipelineIdentifier: adgroup_add_execute
+    type: Pipeline
+  source:
+    type: Webhook
+    spec:
+      type: Custom
+      spec:
+        payloadConditions: []
+        headerConditions: []
+        # The approval-service POSTs here when the manager clicks Approve.
+        # Payload fields available as <+trigger.payload.KEY> in pipeline 2:
+        #   userName, userEmail, userDisplayName, adGroupName,
+        #   requestId, approvedBy, approvedAt
+  inputYaml: |
+    pipeline:
+      identifier: adgroup_add_execute
+      variables:
+        - name: userName
+          type: String
+          value: <+trigger.payload.userName>
+        - name: userEmail
+          type: String
+          value: <+trigger.payload.userEmail>
+        - name: userDisplayName
+          type: String
+          value: <+trigger.payload.userDisplayName>
+        - name: adGroupName
+          type: String
+          value: <+trigger.payload.adGroupName>
+        - name: requestId
+          type: String
+          value: <+trigger.payload.requestId>
+        - name: approvedBy
+          type: String
+          value: <+trigger.payload.approvedBy>
+        - name: approvedAt
+          type: String
+          value: <+trigger.payload.approvedAt>

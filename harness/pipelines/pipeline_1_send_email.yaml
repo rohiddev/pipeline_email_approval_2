@@ -1,0 +1,269 @@
+pipeline:
+  name: adgroup request send email
+  identifier: adgroup_request_send_email
+  orgIdentifier: cfg_sandbox_dev
+  projectIdentifier: cfgIDPproject
+  description: >
+    Stage 1: Calls the approval-service to create a request record and send the
+    manager a one-click approval email.
+    Stage 2: Polls the approval-service every 5 minutes until the manager decides
+    (approved or rejected), then exits. Pipeline 2 is fired directly by the
+    approval-service on the approved path.
+  tags:
+    access-management: ""
+    ad-group: ""
+
+  variables:
+    - name: userName
+      type: String
+      description: "Corp ID of the requesting user (e.g. D108991)"
+      value: <+trigger.payload.userName>
+
+    - name: userEmail
+      type: String
+      description: "Email address of the requesting user"
+      value: <+trigger.payload.userEmail>
+
+    - name: userDisplayName
+      type: String
+      description: "Full display name of the requesting user"
+      value: <+trigger.payload.userDisplayName>
+
+    - name: adGroupName
+      type: String
+      description: "AD group to add the user to"
+      value: <+trigger.payload.adGroupName>
+
+    - name: managerEmail
+      type: String
+      description: "Manager email — approval email will be sent here"
+      value: <+trigger.payload.managerEmail>
+
+    - name: businessJustification
+      type: String
+      description: "User-supplied reason for the access request"
+      value: <+trigger.payload.businessJustification>
+
+    - name: urgency
+      type: String
+      description: "normal or high"
+      value: <+trigger.payload.urgency>
+
+    - name: approvalServiceBaseUrl
+      type: String
+      description: "Base URL of the approval-service (in-cluster)"
+      value: "http://approval-service.platform-engineering.svc.cluster.local:8080"
+
+  stages:
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 1: Send Approval Email
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Send Approval Email
+        identifier: send_approval_email
+        type: Custom
+        spec:
+          execution:
+            steps:
+
+              # Step 1: POST to approval-service to create request + send email
+              - step:
+                  name: Create Request and Send Email
+                  identifier: create_request_and_send_email
+                  type: Http
+                  timeout: 30s
+                  spec:
+                    url: "<+pipeline.variables.approvalServiceBaseUrl>/api/request"
+                    method: POST
+                    headers:
+                      - key: Content-Type
+                        value: application/json
+                      - key: X-Api-Key
+                        value: <+secrets.getValue("approval_service_api_key")>
+                    requestBody: >-
+                      {
+                        "userName": "<+pipeline.variables.userName>",
+                        "userEmail": "<+pipeline.variables.userEmail>",
+                        "userDisplayName": "<+pipeline.variables.userDisplayName>",
+                        "adGroupName": "<+pipeline.variables.adGroupName>",
+                        "managerEmail": "<+pipeline.variables.managerEmail>",
+                        "businessJustification": "<+pipeline.variables.businessJustification>",
+                        "urgency": "<+pipeline.variables.urgency>",
+                        "pipelineExecutionUrl": "https://app.harness.io/ng/account/<+account.identifier>/org/cfg_sandbox_dev/projects/cfgIDPproject/pipelines/adgroup_request_send_email/executions/<+pipeline.executionId>/pipeline"
+                      }
+                    outputVariables:
+                      - name: requestId
+                        value: <+json.object(httpResponseBody).requestId>
+                        type: String
+                      - name: requestStatus
+                        value: <+json.object(httpResponseBody).status>
+                        type: String
+                    assertion: httpResponseCode == 201
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+                  failureStrategies:
+                    - onFailure:
+                        errors: [AllErrors]
+                        action:
+                          type: Retry
+                          spec:
+                            retryCount: 2
+                            retryIntervals: ["30s"]
+                            onRetryFailure:
+                              action:
+                                type: Abort
+
+              # Step 2: Log request ID for traceability
+              - step:
+                  name: Log Request ID
+                  identifier: log_request_id
+                  type: ShellScript
+                  timeout: 1m
+                  spec:
+                    shell: Bash
+                    onDelegate: true
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          echo "Request created successfully."
+                          echo "Request ID  : <+steps.create_request_and_send_email.output.outputVariables.requestId>"
+                          echo "User        : <+pipeline.variables.userDisplayName> (<+pipeline.variables.userName>)"
+                          echo "AD Group    : <+pipeline.variables.adGroupName>"
+                          echo "Manager     : <+pipeline.variables.managerEmail>"
+                          echo "Urgency     : <+pipeline.variables.urgency>"
+                          echo "Approval email sent. Polling for manager decision..."
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Abort
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 2: Poll for Manager Decision
+    # Polls every 5 minutes. Retries up to 576 times = 48h maximum wait.
+    # The assertion fails (causing a retry) while status == "pending".
+    # When status is "approved" or "rejected" the assertion passes and the
+    # stage exits cleanly. Pipeline 2 will have already been triggered by
+    # the approval-service on the approved path.
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Poll for Manager Decision
+        identifier: poll_for_manager_decision
+        type: Custom
+        spec:
+          execution:
+            steps:
+
+              - step:
+                  name: Poll Decision Status
+                  identifier: poll_decision_status
+                  type: Http
+                  timeout: 48h
+                  spec:
+                    url: "<+pipeline.variables.approvalServiceBaseUrl>/api/request/<+pipeline.stages.send_approval_email.spec.execution.steps.create_request_and_send_email.output.outputVariables.requestId>/status"
+                    method: GET
+                    headers:
+                      - key: X-Api-Key
+                        value: <+secrets.getValue("approval_service_api_key")>
+                    outputVariables:
+                      - name: decisionStatus
+                        value: <+json.object(httpResponseBody).status>
+                        type: String
+                      - name: decidedBy
+                        value: <+json.object(httpResponseBody).decidedBy>
+                        type: String
+                      - name: decidedAt
+                        value: <+json.object(httpResponseBody).decidedAt>
+                        type: String
+                    # Assertion PASSES only when a decision has been made.
+                    # While pending this fails, triggering the retry.
+                    assertion: >
+                      <+json.object(httpResponseBody).status> == "approved" ||
+                      <+json.object(httpResponseBody).status> == "rejected"
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+                  failureStrategies:
+                    - onFailure:
+                        errors: [AllErrors]
+                        action:
+                          type: Retry
+                          spec:
+                            retryCount: 576
+                            retryIntervals: ["5m"]
+                            onRetryFailure:
+                              action:
+                                type: Abort
+
+              # Step 2: Log decision for audit trail
+              - step:
+                  name: Log Decision
+                  identifier: log_decision
+                  type: ShellScript
+                  timeout: 1m
+                  spec:
+                    shell: Bash
+                    onDelegate: true
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          STATUS="<+steps.poll_decision_status.output.outputVariables.decisionStatus>"
+                          DECIDED_BY="<+steps.poll_decision_status.output.outputVariables.decidedBy>"
+                          DECIDED_AT="<+steps.poll_decision_status.output.outputVariables.decidedAt>"
+
+                          echo "Manager decision received."
+                          echo "Status     : $STATUS"
+                          echo "Decided by : $DECIDED_BY"
+                          echo "Decided at : $DECIDED_AT"
+
+                          if [ "$STATUS" = "approved" ]; then
+                            echo "Request APPROVED. Pipeline 2 (ad_group_add_execute) has been triggered by approval-service."
+                          else
+                            echo "Request REJECTED. Requestor will receive a rejection notification email."
+                          fi
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Abort
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 3: Notify Requestor on Success (approval path)
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Notify Requestor on Success
+        identifier: notify_requestor_on_success
+        template:
+          templateRef: idp_notify_success_stage
+          versionLabel: "1.0"
+        when:
+          pipelineStatus: Success
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Ignore
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 4: Notify Admin on Failure
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Notify Admin on Failure
+        identifier: notify_admin_on_failure
+        template:
+          templateRef: idp_notify_failure_stage
+          versionLabel: "1.0"
+        when:
+          pipelineStatus: Failure
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Ignore

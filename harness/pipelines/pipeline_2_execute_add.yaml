@@ -1,0 +1,343 @@
+pipeline:
+  name: adgroup add execute
+  identifier: adgroup_add_execute
+  orgIdentifier: cfg_sandbox_dev
+  projectIdentifier: cfgIDPproject
+  description: >
+    Fired by the approval-service via custom webhook trigger when the manager
+    approves the request. Adds the user to the AD group and notifies the requestor.
+    All inputs arrive via trigger.payload from the approval-service POST body.
+  tags:
+    access-management: ""
+    ad-group: ""
+
+  variables:
+    - name: userName
+      type: String
+      description: "Corp ID of the user to add (e.g. D108991)"
+      value: <+trigger.payload.userName>
+
+    - name: userEmail
+      type: String
+      description: "Email of the user to notify on completion"
+      value: <+trigger.payload.userEmail>
+
+    - name: userDisplayName
+      type: String
+      description: "Full display name of the user"
+      value: <+trigger.payload.userDisplayName>
+
+    - name: adGroupName
+      type: String
+      description: "AD group to add the user to"
+      value: <+trigger.payload.adGroupName>
+
+    - name: requestId
+      type: String
+      description: "Approval-service request ID for audit linkage"
+      value: <+trigger.payload.requestId>
+
+    - name: approvedBy
+      type: String
+      description: "Manager email who approved the request"
+      value: <+trigger.payload.approvedBy>
+
+    - name: approvedAt
+      type: String
+      description: "ISO timestamp of approval"
+      value: <+trigger.payload.approvedAt>
+
+  stages:
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 1: Add User to AD Group
+    # Replace the ShellScript body with your actual AD/LDAP or Azure AD call.
+    # Options documented in comments below.
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Add User to AD Group
+        identifier: add_user_to_ad_group
+        type: Custom
+        spec:
+          execution:
+            steps:
+
+              - step:
+                  name: Log Approval Context
+                  identifier: log_approval_context
+                  type: ShellScript
+                  timeout: 1m
+                  spec:
+                    shell: Bash
+                    onDelegate: true
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          echo "AD Group Add triggered by manager approval."
+                          echo "Request ID  : <+pipeline.variables.requestId>"
+                          echo "User        : <+pipeline.variables.userDisplayName> (<+pipeline.variables.userName>)"
+                          echo "AD Group    : <+pipeline.variables.adGroupName>"
+                          echo "Approved by : <+pipeline.variables.approvedBy>"
+                          echo "Approved at : <+pipeline.variables.approvedAt>"
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+
+              # ----------------------------------------------------------------
+              # Option A: Internal AD Management REST API
+              # Replace URL and payload with your internal AD API spec.
+              # ----------------------------------------------------------------
+              - step:
+                  name: Call AD Management API
+                  identifier: call_ad_management_api
+                  type: Http
+                  timeout: 2m
+                  spec:
+                    url: "<+secrets.getValue('ad_management_api_base_url')>/groups/<+pipeline.variables.adGroupName>/members"
+                    method: POST
+                    headers:
+                      - key: Content-Type
+                        value: application/json
+                      - key: Authorization
+                        value: "Bearer <+secrets.getValue('ad_management_api_token')>"
+                    requestBody: >-
+                      {
+                        "corpId": "<+pipeline.variables.userName>",
+                        "requestId": "<+pipeline.variables.requestId>",
+                        "approvedBy": "<+pipeline.variables.approvedBy>"
+                      }
+                    outputVariables:
+                      - name: addStatus
+                        value: <+json.object(httpResponseBody).status>
+                        type: String
+                      - name: membershipId
+                        value: <+json.object(httpResponseBody).membershipId>
+                        type: String
+                    assertion: httpResponseCode == 200 || httpResponseCode == 201
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+                  failureStrategies:
+                    - onFailure:
+                        errors: [AllErrors]
+                        action:
+                          type: Retry
+                          spec:
+                            retryCount: 2
+                            retryIntervals: ["30s"]
+                            onRetryFailure:
+                              action:
+                                type: Abort
+
+              # ----------------------------------------------------------------
+              # Option B: Azure AD via Microsoft Graph API (uncomment if using)
+              # Requires an app registration with Group.ReadWrite.All permission.
+              # ----------------------------------------------------------------
+              # - step:
+              #     name: Add Member via Graph API
+              #     identifier: add_member_via_graph_api
+              #     type: Http
+              #     timeout: 2m
+              #     spec:
+              #       url: "https://graph.microsoft.com/v1.0/groups/<GROUP_OBJECT_ID>/members/$ref"
+              #       method: POST
+              #       headers:
+              #         - key: Content-Type
+              #           value: application/json
+              #         - key: Authorization
+              #           value: "Bearer <+secrets.getValue('azure_graph_api_token')>"
+              #       requestBody: >-
+              #         {
+              #           "@odata.id": "https://graph.microsoft.com/v1.0/users/<USER_OBJECT_ID>"
+              #         }
+              #       assertion: httpResponseCode == 204
+              #       delegateSelectors:
+              #         - act-delegate-k8s-ephub-p2r1
+
+              # ----------------------------------------------------------------
+              # Option C: LDAP via ShellScript (uncomment if using)
+              # Requires ldap-utils installed on the delegate image.
+              # ----------------------------------------------------------------
+              # - step:
+              #     name: Add Member via LDAP
+              #     identifier: add_member_via_ldap
+              #     type: ShellScript
+              #     timeout: 2m
+              #     spec:
+              #       shell: Bash
+              #       onDelegate: true
+              #       source:
+              #         type: Inline
+              #         spec:
+              #           script: |
+              #             LDAP_HOST="<+secrets.getValue('ldap_host')>"
+              #             BIND_DN="<+secrets.getValue('ldap_bind_dn')>"
+              #             BIND_PW="<+secrets.getValue('ldap_bind_password')>"
+              #             GROUP_DN="CN=<+pipeline.variables.adGroupName>,OU=Groups,DC=example,DC=com"
+              #             USER_DN="CN=<+pipeline.variables.userName>,OU=Users,DC=example,DC=com"
+              #
+              #             ldapmodify -H "ldap://$LDAP_HOST" \
+              #               -D "$BIND_DN" -w "$BIND_PW" <<EOF
+              #             dn: $GROUP_DN
+              #             changetype: modify
+              #             add: member
+              #             member: $USER_DN
+              #             EOF
+              #       delegateSelectors:
+              #         - act-delegate-k8s-ephub-p2r1
+
+              # Step: Log success
+              - step:
+                  name: Log Add Result
+                  identifier: log_add_result
+                  type: ShellScript
+                  timeout: 1m
+                  spec:
+                    shell: Bash
+                    onDelegate: true
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          echo "User <+pipeline.variables.userName> successfully added to <+pipeline.variables.adGroupName>"
+                          echo "Membership ID : <+steps.call_ad_management_api.output.outputVariables.membershipId>"
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Abort
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 2: Verify Membership
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Verify Membership
+        identifier: verify_membership
+        type: Custom
+        spec:
+          execution:
+            steps:
+
+              - step:
+                  name: Check Group Membership
+                  identifier: check_group_membership
+                  type: Http
+                  timeout: 2m
+                  spec:
+                    url: "<+secrets.getValue('ad_management_api_base_url')>/groups/<+pipeline.variables.adGroupName>/members/<+pipeline.variables.userName>"
+                    method: GET
+                    headers:
+                      - key: Authorization
+                        value: "Bearer <+secrets.getValue('ad_management_api_token')>"
+                    outputVariables:
+                      - name: membershipConfirmed
+                        value: <+json.object(httpResponseBody).isMember>
+                        type: String
+                    assertion: <+json.object(httpResponseBody).isMember> == true
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+                  failureStrategies:
+                    - onFailure:
+                        errors: [AllErrors]
+                        action:
+                          type: Retry
+                          spec:
+                            retryCount: 3
+                            retryIntervals: ["20s"]
+                            onRetryFailure:
+                              action:
+                                type: Abort
+
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Abort
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 3: Notify Requestor on Success
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Notify Requestor on Success
+        identifier: notify_requestor_on_success
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: Send Success Email
+                  identifier: send_success_email
+                  type: ShellScript
+                  timeout: 1m
+                  spec:
+                    shell: Bash
+                    onDelegate: true
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          SMTP_HOST="<+secrets.getValue('smtp_host')>"
+                          SMTP_PORT="<+secrets.getValue('smtp_port')>"
+                          SMTP_USER="<+secrets.getValue('smtp_user')>"
+                          SMTP_PASS="<+secrets.getValue('smtp_password')>"
+                          FROM="noreply-idp@example.com"
+                          TO="<+pipeline.variables.userEmail>"
+                          SUBJECT="Access Granted: <+pipeline.variables.adGroupName>"
+
+                          BODY=$(cat <<EMAILBODY
+                          Hi <+pipeline.variables.userDisplayName>,
+
+                          Your request to join the AD group has been approved and completed.
+
+                          Group      : <+pipeline.variables.adGroupName>
+                          Approved by: <+pipeline.variables.approvedBy>
+                          Request ID : <+pipeline.variables.requestId>
+
+                          Your access is now active. If you need to re-login or refresh credentials,
+                          please do so to pick up the new group membership.
+
+                          Platform Engineering
+                          EMAILBODY
+                          )
+
+                          curl -s \
+                            --url "smtp://$SMTP_HOST:$SMTP_PORT" \
+                            --user "$SMTP_USER:$SMTP_PASS" \
+                            --mail-from "$FROM" \
+                            --mail-rcpt "$TO" \
+                            --upload-file - <<EOF
+                          From: Platform Engineering <$FROM>
+                          To: $TO
+                          Subject: $SUBJECT
+
+                          $BODY
+                          EOF
+
+                          echo "Success notification sent to <+pipeline.variables.userEmail>"
+                    delegateSelectors:
+                      - act-delegate-k8s-ephub-p2r1
+        when:
+          pipelineStatus: Success
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Ignore
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # STAGE 4: Notify Admin on Failure
+    # ──────────────────────────────────────────────────────────────────────────
+    - stage:
+        name: Notify Admin on Failure
+        identifier: notify_admin_on_failure
+        template:
+          templateRef: idp_notify_failure_stage
+          versionLabel: "1.0"
+        when:
+          pipelineStatus: Failure
+        failureStrategies:
+          - onFailure:
+              errors: [AllErrors]
+              action:
+                type: Ignore
